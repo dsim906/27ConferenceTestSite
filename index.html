@@ -29,6 +29,9 @@
   <!-- Babel Standalone for In-Browser JSX Compilation (Zero Build Step Required on GitHub Pages) -->
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 
+  <!-- Official Google Identity Services (GIS) OAuth 2.0 Web SDK -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+
   <style>
     html {
       scroll-behavior: smooth;
@@ -114,13 +117,25 @@
     import { getFirestore, doc, setDoc, onSnapshot } from 'firebase/firestore';
 
     // ============================================================================
-    // GITHUB PAGES FIREBASE CLOUD CONFIGURATION
+    // GITHUB PAGES FIREBASE & GOOGLE SHEETS CLOUD CONFIGURATION
     // ============================================================================
+    // GOOGLE SHEETS LIVE DATABASE URL:
+    // Paste your deployed Google Apps Script Web App URL here (or paste it directly
+    // inside Footer -> Admin Login -> Google OAuth & Sheets) to permanently link
+    // this GitHub Pages site to your multi-tab CCISD Google Sheet.
+    const DEFAULT_GOOGLE_SHEETS_WEBAPP_URL = "";
+
+    // GOOGLE OAUTH 2.0 WEB CLIENT ID (DIRECT NATIVE GOOGLE LOGIN — NO FIREBASE NEEDED):
+    // Paste your Google OAuth 2.0 Web Client ID ("xxxx.apps.googleusercontent.com")
+    // here OR paste it inside Footer -> Admin Login -> Google OAuth & Sheets (which
+    // automatically saves it to your Master Google Sheet for all visitors).
+    const DEFAULT_GOOGLE_OAUTH_CLIENT_ID = "";
+
     // OPTIONAL FOR LIVE MULTI-DEVICE CLOUD SYNC & GOOGLE OAUTH ON GITHUB PAGES:
     // Paste your Firebase Web App config object below (from Firebase Console ->
     // Project Settings -> Your Apps), enable Authentication -> Google, and enable
     // Cloud Firestore. If left as `null`, the site runs immediately on GitHub Pages
-    // using responsive in-memory session state.
+    // using Google Sheets Auto-Sync and responsive browser state.
     const GITHUB_FIREBASE_CONFIG = null;
     /* Example:
     const GITHUB_FIREBASE_CONFIG = {
@@ -188,7 +203,10 @@
       showAnnouncements: true,
       showAgendaPreview: true,
       showFloorPlanPublic: true,
-      showEventGuidePublic: true
+      showEventGuidePublic: true,
+      googleOAuthClientId: '',
+      strictGoogleOAuthOnly: false,
+      allowedGoogleDomains: ''
     };
 
     const DEFAULT_TRACKS = [
@@ -1091,9 +1109,61 @@
       const [cloudReady, setCloudReady] = useState(!db);
       const isRemoteUpdateRef = useRef(false);
 
-      // Active Google Account Session
-      const [googleSession, setGoogleSession] = useState(null);
+      // Google Sheets Live Multi-Tab Database Synchronization State
+      const [sheetsWebAppUrl, setSheetsWebAppUrl] = useState(() => {
+        if (DEFAULT_GOOGLE_SHEETS_WEBAPP_URL) return DEFAULT_GOOGLE_SHEETS_WEBAPP_URL;
+        try {
+          return localStorage.getItem('ccisd_google_sheets_webapp_url') || '';
+        } catch (_) {
+          return '';
+        }
+      });
+      const [sheetsNotebookUrl, setSheetsNotebookUrl] = useState(() => {
+        try {
+          return localStorage.getItem('ccisd_google_sheets_notebook_url') || '';
+        } catch (_) {
+          return '';
+        }
+      });
+      const [sheetsAutoSync, setSheetsAutoSync] = useState(true);
+      const [sheetsSyncStatus, setSheetsSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'error'
+      const [lastSheetsSyncAt, setLastSheetsSyncAt] = useState('');
+      const [sheetsInitialLoaded, setSheetsInitialLoaded] = useState(false);
+
+      // Active Google Account Session (Persisted in browser storage across refreshes)
+      const [googleSession, setGoogleSession] = useState(() => {
+        try {
+          const saved = localStorage.getItem('ccisd_google_oauth_session');
+          return saved ? JSON.parse(saved) : null;
+        } catch (_) {
+          return null;
+        }
+      });
       const [pendingGoogleOnboarding, setPendingGoogleOnboarding] = useState(null);
+
+      // Resolved Google OAuth 2.0 Client ID (from Branding/Master Sheet, top constant, or local cache)
+      const effectiveGoogleClientId = useMemo(() => {
+        let localCid = '';
+        try {
+          localCid = localStorage.getItem('ccisd_google_oauth_client_id') || '';
+        } catch (_) {}
+        return (
+          branding.googleOAuthClientId ||
+          DEFAULT_GOOGLE_OAUTH_CLIENT_ID ||
+          localCid ||
+          ''
+        ).trim();
+      }, [branding.googleOAuthClientId]);
+
+      useEffect(() => {
+        try {
+          if (googleSession) {
+            localStorage.setItem('ccisd_google_oauth_session', JSON.stringify(googleSession));
+          } else {
+            localStorage.removeItem('ccisd_google_oauth_session');
+          }
+        } catch (_) {}
+      }, [googleSession]);
 
       const [activePortal, setActivePortal] = useState('public');
       const [attendeeTab, setAttendeeTab] = useState('my-schedule');
@@ -1234,6 +1304,194 @@
         engagement
       ]);
 
+      // 4. Google Sheets Multi-Tab Notebook Pull & Push Sync Engine
+      const handleSaveSheetsUrl = (nextUrl) => {
+        const cleaned = (nextUrl || '').trim();
+        setSheetsWebAppUrl(cleaned);
+        try {
+          localStorage.setItem('ccisd_google_sheets_webapp_url', cleaned);
+        } catch (_) {}
+      };
+
+      const pushStateToGoogleSheets = async (targetUrl = sheetsWebAppUrl, silent = false) => {
+        const cleanUrl = (targetUrl || '').trim();
+        if (!cleanUrl) return false;
+
+        setSheetsSyncStatus('syncing');
+        const stateSnapshot = {
+          branding,
+          sessionTracks,
+          formFields,
+          sessions,
+          users,
+          rsvps,
+          checkins,
+          announcements,
+          floorRooms,
+          eventGuide,
+          engagement,
+          updatedAt: new Date().toISOString()
+        };
+
+        const payload = {
+          action: 'syncAllTabs',
+          tabs: buildTabularSheetsPayload(stateSnapshot),
+          state: stateSnapshot
+        };
+
+        try {
+          // Using text/plain avoids CORS preflight blocks on Google Apps Script Web Apps
+          const res = await fetch(cleanUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if (data && data.ok) {
+            setSheetsSyncStatus('connected');
+            const nowStr = new Date().toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit'
+            });
+            setLastSheetsSyncAt(nowStr);
+            if (data.spreadsheetUrl) {
+              setSheetsNotebookUrl(data.spreadsheetUrl);
+              try {
+                localStorage.setItem('ccisd_google_sheets_notebook_url', data.spreadsheetUrl);
+              } catch (_) {}
+            }
+            if (!silent) {
+              showToast('Synced all 9 tabs to your CCISD Google Sheets Notebook!');
+            }
+            return true;
+          }
+          throw new Error(data?.error || 'Unexpected response from Google Sheets Web App.');
+        } catch (err) {
+          console.error('Google Sheets push sync error:', err);
+          setSheetsSyncStatus('error');
+          if (!silent) {
+            showToast(
+              'Could not reach Google Sheets Web App. Confirm deployment access is set to "Anyone".',
+              'error'
+            );
+          }
+          return false;
+        }
+      };
+
+      const pullStateFromGoogleSheets = async (targetUrl = sheetsWebAppUrl, silent = false) => {
+        const cleanUrl = (targetUrl || '').trim();
+        if (!cleanUrl) {
+          setSheetsInitialLoaded(true);
+          return false;
+        }
+
+        setSheetsSyncStatus('syncing');
+        try {
+          const separator = cleanUrl.includes('?') ? '&' : '?';
+          const res = await fetch(`${cleanUrl}${separator}action=loadAll&t=${Date.now()}`);
+          const data = await res.json();
+          if (data && data.ok) {
+            if (data.spreadsheetUrl) {
+              setSheetsNotebookUrl(data.spreadsheetUrl);
+              try {
+                localStorage.setItem('ccisd_google_sheets_notebook_url', data.spreadsheetUrl);
+              } catch (_) {}
+            }
+
+            if (data.state && typeof data.state === 'object') {
+              isRemoteUpdateRef.current = true;
+              const s = data.state;
+              if (s.branding) setBranding(s.branding);
+              if (s.sessionTracks) setSessionTracks(s.sessionTracks);
+              if (s.formFields) setFormFields(s.formFields);
+              if (s.sessions) setSessions(s.sessions);
+              if (s.users) setUsers(s.users);
+              if (s.rsvps) setRsvps(s.rsvps);
+              if (s.checkins) setCheckins(s.checkins);
+              if (s.announcements) setAnnouncements(s.announcements);
+              if (s.floorRooms) setFloorRooms(s.floorRooms);
+              if (s.eventGuide) setEventGuide(s.eventGuide);
+              if (s.engagement) setEngagement(s.engagement);
+              setTimeout(() => {
+                isRemoteUpdateRef.current = false;
+              }, 80);
+              setSheetsSyncStatus('connected');
+              setLastSheetsSyncAt(
+                new Date().toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit'
+                })
+              );
+              setSheetsInitialLoaded(true);
+              if (!silent) {
+                showToast('Loaded latest conference data from Google Sheets!');
+              }
+              return true;
+            } else {
+              // Brand-new auto-created Google Sheet — seed all 9 tabs automatically!
+              setSheetsInitialLoaded(true);
+              await pushStateToGoogleSheets(cleanUrl, silent);
+              return true;
+            }
+          }
+          throw new Error(data?.error || 'Invalid Google Sheets response.');
+        } catch (err) {
+          console.error('Google Sheets pull error:', err);
+          setSheetsSyncStatus('error');
+          setSheetsInitialLoaded(true);
+          if (!silent) {
+            showToast(
+              'Unable to load from Google Sheets URL. Check that Web App access is set to "Anyone".',
+              'error'
+            );
+          }
+          return false;
+        }
+      };
+
+      // Auto-load from Google Sheets on startup when a Web App URL is configured
+      useEffect(() => {
+        if (!sheetsWebAppUrl) {
+          setSheetsInitialLoaded(true);
+          return;
+        }
+        pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+      }, [sheetsWebAppUrl]);
+
+      // Auto-sync any registration, RSVP, track edit, or 6-char check-in to Google Sheets
+      useEffect(() => {
+        if (
+          !sheetsWebAppUrl ||
+          !sheetsAutoSync ||
+          !sheetsInitialLoaded ||
+          isRemoteUpdateRef.current
+        ) {
+          return undefined;
+        }
+        const timer = setTimeout(() => {
+          pushStateToGoogleSheets(sheetsWebAppUrl, true);
+        }, 900);
+        return () => clearTimeout(timer);
+      }, [
+        sheetsWebAppUrl,
+        sheetsAutoSync,
+        sheetsInitialLoaded,
+        branding,
+        sessionTracks,
+        formFields,
+        sessions,
+        users,
+        rsvps,
+        checkins,
+        announcements,
+        floorRooms,
+        eventGuide,
+        engagement
+      ]);
+
       const showToast = (message, type = 'success') => {
         setToast({ message, type });
         setTimeout(() => {
@@ -1288,6 +1546,7 @@
           return;
         }
         if (targetPortal === 'admin') {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
           if (currentAdmin) {
             setActivePortal('admin');
           } else {
@@ -1301,6 +1560,24 @@
         if (!cleanEmail) {
           showToast('A valid Google Account email is required.', 'error');
           return false;
+        }
+
+        // Optional Admin-configured Google Workspace domain restriction
+        const rawDomains = (branding.allowedGoogleDomains || '').trim();
+        if (rawDomains) {
+          const allowedList = rawDomains
+            .split(',')
+            .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+            .filter(Boolean);
+          const userDomain = cleanEmail.split('@')[1] || '';
+          const isPreAuthorized = users.some((u) => u.email.toLowerCase() === cleanEmail);
+          if (allowedList.length > 0 && !allowedList.includes(userDomain) && !isPreAuthorized) {
+            showToast(
+              `Sign-in restricted to authorized school domains (${allowedList.join(', ')}).`,
+              'error'
+            );
+            return false;
+          }
         }
 
         const normalizedGoogle = {
@@ -1425,6 +1702,12 @@
       };
 
       const handleSignOutGoogle = () => {
+        try {
+          if (window.google?.accounts?.id?.disableAutoSelect) {
+            window.google.accounts.id.disableAutoSelect();
+          }
+          localStorage.removeItem('ccisd_google_oauth_session');
+        } catch (_) {}
         setGoogleSession(null);
         setPendingGoogleOnboarding(null);
         setActivePortal('public');
@@ -1841,25 +2124,6 @@
                   </button>
                 )}
 
-                <div className="h-4 w-px bg-slate-600 mx-0.5 hidden sm:block" />
-
-                <button
-                  type="button"
-                  onClick={() => handleOpenPortal('admin')}
-                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl font-bold transition flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
-                    activePortal === 'admin'
-                      ? 'bg-amber-300 text-slate-950 font-extrabold shadow-sm'
-                      : 'bg-slate-900 border border-sky-300/40 hover:bg-slate-800 text-slate-100'
-                  }`}
-                  title="CCISD Admin Backend (Google Admin Login)"
-                  aria-label={currentAdmin ? 'CCISD Admin Panel' : 'CCISD Admin Google Login'}
-                >
-                  <Shield className="w-3.5 h-3.5 text-amber-300" />
-                  <span className="hidden sm:inline">
-                    {currentAdmin ? 'Admin Console' : 'Admin'}
-                  </span>
-                </button>
-
                 {googleSession && (
                   <button
                     type="button"
@@ -2028,6 +2292,7 @@
                   onAdminAssignSession={handleAdminAssignSession}
                   onAdminRemoveSessionAssignment={handleAdminRemoveSessionAssignment}
                   checkins={checkins}
+                  setCheckins={setCheckins}
                   onAdminToggleCheckIn={handleAdminToggleCheckIn}
                   onOpenRoomCodeSheet={(s) => setRoomCodeSheetSession(s)}
                   onSelectSession={(s) => setActiveSessionDetail(s)}
@@ -2039,6 +2304,16 @@
                   setAnnouncements={setAnnouncements}
                   engagement={engagement}
                   setEngagement={setEngagement}
+                  sheetsWebAppUrl={sheetsWebAppUrl}
+                  onSaveSheetsUrl={handleSaveSheetsUrl}
+                  sheetsNotebookUrl={sheetsNotebookUrl}
+                  sheetsAutoSync={sheetsAutoSync}
+                  setSheetsAutoSync={setSheetsAutoSync}
+                  sheetsSyncStatus={sheetsSyncStatus}
+                  lastSheetsSyncAt={lastSheetsSyncAt}
+                  onPushGoogleSheets={pushStateToGoogleSheets}
+                  onPullGoogleSheets={pullStateFromGoogleSheets}
+                  effectiveGoogleClientId={effectiveGoogleClientId}
                   onOpenResetModal={() => setConfirmResetModal(true)}
                   onSwitchGoogleAccount={() => setGoogleAuthModalMode('admin')}
                   onLogout={handleSignOutGoogle}
@@ -2087,14 +2362,35 @@
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-4">
-                <button onClick={() => setActivePortal('public')} className="hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePortal('public');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="hover:text-white transition"
+                >
                   Public Microsite
                 </button>
-                <button onClick={() => handleOpenPortal('attendee')} className="hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => handleOpenPortal('attendee')}
+                  className="hover:text-white transition"
+                >
                   {currentAttendee ? 'My Google Schedule' : 'Google Sign-In'}
                 </button>
-                <button onClick={() => handleOpenPortal('admin')} className="hover:text-white">
-                  CCISD Admin
+                <button
+                  type="button"
+                  onClick={() => handleOpenPortal('admin')}
+                  aria-label={currentAdmin ? 'Open CCISD Admin Console' : 'CCISD Admin Login'}
+                  className={`px-3 py-1.5 rounded-xl font-bold transition inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                    activePortal === 'admin'
+                      ? 'bg-amber-300 text-slate-950 font-extrabold shadow-sm'
+                      : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border border-sky-300/30'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5 text-amber-300" />
+                  <span>{currentAdmin ? 'CCISD Admin Console' : 'Admin Login'}</span>
                 </button>
               </div>
             </div>
@@ -2119,6 +2415,7 @@
             <GoogleAuthModal
               mode={googleAuthModalMode}
               branding={branding}
+              googleClientId={effectiveGoogleClientId}
               auth={auth}
               users={users}
               currentGoogleEmail={googleSession?.email || ''}
@@ -3607,6 +3904,7 @@
       onAdminAssignSession,
       onAdminRemoveSessionAssignment,
       checkins,
+      setCheckins,
       onAdminToggleCheckIn,
       onOpenRoomCodeSheet,
       onSelectSession,
@@ -3618,6 +3916,16 @@
       setAnnouncements,
       engagement,
       setEngagement,
+      sheetsWebAppUrl,
+      onSaveSheetsUrl,
+      sheetsNotebookUrl,
+      sheetsAutoSync,
+      setSheetsAutoSync,
+      sheetsSyncStatus,
+      lastSheetsSyncAt,
+      onPushGoogleSheets,
+      onPullGoogleSheets,
+      effectiveGoogleClientId,
       onOpenResetModal,
       onSwitchGoogleAccount,
       onLogout,
@@ -3675,6 +3983,21 @@
         notes: ''
       });
 
+      const [sheetsUrlDraft, setSheetsUrlDraft] = useState(sheetsWebAppUrl || '');
+      useEffect(() => {
+        setSheetsUrlDraft(sheetsWebAppUrl || '');
+      }, [sheetsWebAppUrl]);
+
+      const [oauthClientIdDraft, setOauthClientIdDraft] = useState(effectiveGoogleClientId || '');
+      useEffect(() => {
+        setOauthClientIdDraft(effectiveGoogleClientId || '');
+      }, [effectiveGoogleClientId]);
+
+      const detectedOrigin =
+        typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'https://your-github-username.github.io';
+
       useEffect(() => {
         if (!sessions.some((s) => s.id === selectedCheckinSessionId)) {
           setSelectedCheckinSessionId(sessions[0]?.id || '');
@@ -3695,6 +4018,7 @@
 
       const sidebarItems = [
         { id: 'overview', label: 'Analytics & Insights', icon: BarChart3 },
+        { id: 'google-sheets', label: 'Google OAuth & Sheets', icon: FileText },
         { id: 'registrations', label: `Google Users & Roster (${users.length})`, icon: Users },
         { id: 'sessions', label: `Sessions, Tracks & Assign (${sessions.length})`, icon: Calendar },
         { id: 'checkins', label: `Session Check-Ins (${checkins.length})`, icon: KeyRound },
@@ -4129,7 +4453,7 @@
                           setUsers((prev) => [...prev, created]);
                           setNewUserForm({ ...newUserForm, name: '', email: '' });
                           showToast(
-                            `Authorized Google Account ${created.email} (${created.role}).`
+                            `Authorized Google Account ${created.email} (${created.role}). When they sign in with Google, their schedule & role will load automatically!`
                           );
                         }}
                         className="px-3 py-2 rounded-xl bg-amber-400 text-slate-950 font-extrabold flex items-center justify-center gap-1"
@@ -4261,6 +4585,7 @@
                 </div>
               )}
 
+              {/* ADMIN TAB 3: SESSIONS, TRACKS MANAGER & MANUAL USER ASSIGNMENT */}
               {adminTab === 'sessions' && (
                 <div className="space-y-6">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -4294,13 +4619,15 @@
 
                   {/* 1. CONFERENCE TRACKS MANAGER */}
                   <div className={`${cardClass} rounded-2xl p-5 space-y-4`}>
-                    <div>
-                      <h2 className="text-base font-extrabold text-amber-300">
-                        1. Conference Tracks Manager
-                      </h2>
-                      <p className="text-xs opacity-75">
-                        Add, rename, or remove tracks. Renaming a track automatically updates all sessions in that track.
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-extrabold text-amber-300">
+                          1. Conference Tracks Manager
+                        </h2>
+                        <p className="text-xs opacity-75">
+                          Add, rename, or remove tracks. Renaming a track automatically updates all sessions in that track.
+                        </p>
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap gap-2">
@@ -5812,6 +6139,356 @@
                   </div>
                 </div>
               )}
+
+              {/* ADMIN TAB 11: GOOGLE SHEETS AUTO-PROVISIONING & 2-WAY LIVE SYNC */}
+              {adminTab === 'google-sheets' && (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h1 className="text-2xl font-black flex items-center gap-2">
+                        <FileText className="w-6 h-6 text-emerald-400" />
+                        Google OAuth 2.0 Sign-In & Master Google Sheet Sync
+                      </h1>
+                      <p className="text-xs opacity-80 mt-0.5">
+                        Native Google Identity Services OAuth 2.0 login + automatic 9-tab Master Google Sheet database.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border ${
+                          effectiveGoogleClientId
+                            ? 'bg-sky-500/20 border-sky-300/50 text-sky-200'
+                            : 'bg-slate-800 border-slate-600 text-slate-300'
+                        }`}
+                      >
+                        <GoogleLogoSVG className="w-3.5 h-3.5" />
+                        {effectiveGoogleClientId ? '✓ Live Google OAuth Ready' : 'OAuth Sandbox Mode'}
+                      </span>
+
+                      <span
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border ${
+                          sheetsSyncStatus === 'connected'
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : sheetsSyncStatus === 'syncing'
+                            ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                            : sheetsSyncStatus === 'error'
+                            ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                            : 'bg-slate-800 border-slate-600 text-slate-300'
+                        }`}
+                      >
+                        {sheetsSyncStatus === 'connected'
+                          ? `✓ Live Connected${lastSheetsSyncAt ? ` (${lastSheetsSyncAt})` : ''}`
+                          : sheetsSyncStatus === 'syncing'
+                          ? 'Syncing Tabs...'
+                          : sheetsSyncStatus === 'error'
+                          ? 'Connection Error'
+                          : 'Waiting for Web App URL'}
+                      </span>
+
+                      {sheetsNotebookUrl && (
+                        <a
+                          href={sheetsNotebookUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-400 text-slate-950 text-xs font-black shadow hover:opacity-95"
+                        >
+                          Open Live Google Sheet ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* A. LIVE GOOGLE OAUTH 2.0 CONNECTION CARD */}
+                  <div className={`${cardClass} rounded-2xl p-5 space-y-4 text-xs`}>
+                    <div>
+                      <h2 className="text-base font-extrabold text-sky-300 flex items-center gap-2">
+                        <GoogleLogoSVG className="w-4 h-4" />
+                        A. Google OAuth 2.0 Connection (Pre-Wired in Code)
+                      </h2>
+                      <p className="opacity-80 mt-0.5">
+                        Google Identity Services OAuth 2.0 (<code className="font-mono">accounts.google.com/gsi/client</code>) is already embedded and wired. Paste your Web Client ID below (it syncs automatically via your Master Google Sheet to all visitors).
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="text"
+                        value={oauthClientIdDraft}
+                        onChange={(e) => setOauthClientIdDraft(e.target.value)}
+                        placeholder="1234567890-abcdefg.apps.googleusercontent.com"
+                        className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-sky-400/40 text-white font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cleaned = oauthClientIdDraft.trim();
+                          try {
+                            localStorage.setItem('ccisd_google_oauth_client_id', cleaned);
+                          } catch (_) {}
+                          setBranding({ ...branding, googleOAuthClientId: cleaned });
+                          showToast(
+                            cleaned
+                              ? 'Activated Google OAuth 2.0 Client ID across the platform!'
+                              : 'Cleared Google OAuth Client ID (reverted to preview chooser).',
+                            cleaned ? 'success' : 'info'
+                          );
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-sky-300 text-slate-950 font-black shrink-0"
+                      >
+                        Save OAuth Client ID
+                      </button>
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-3 pt-1">
+                      <div className="space-y-1">
+                        <label className="font-bold block text-slate-200">
+                          Optional Allowed School Domains (comma-separated, blank = any Google account)
+                        </label>
+                        <input
+                          type="text"
+                          value={branding.allowedGoogleDomains || ''}
+                          onChange={(e) =>
+                            setBranding({ ...branding, allowedGoogleDomains: e.target.value })
+                          }
+                          placeholder="e.g. ccisd.net, hancock.k12.mi.us, hpts.us"
+                          className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                        />
+                      </div>
+
+                      <div className="flex items-end pb-1">
+                        <label className="flex items-center gap-2 font-bold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(branding.strictGoogleOAuthOnly)}
+                            onChange={(e) =>
+                              setBranding({ ...branding, strictGoogleOAuthOnly: e.target.checked })
+                            }
+                          />
+                          <span>
+                            Production Lock: Require Live Google OAuth Only (hide demo account picker)
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-slate-950/70 border border-sky-400/25 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-extrabold text-amber-300">
+                          Quick 30-Second Google Cloud Client ID Grab:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            copyTextSafely(detectedOrigin);
+                            showToast(`Copied Authorized JavaScript Origin: ${detectedOrigin}`);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-200 font-bold"
+                        >
+                          Copy This Site’s Origin ({detectedOrigin})
+                        </button>
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1 opacity-85 leading-relaxed">
+                        <li>
+                          Open{' '}
+                          <a
+                            href="https://console.cloud.google.com/apis/credentials"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-sky-300 underline font-bold"
+                          >
+                            Google Cloud Console → Credentials
+                          </a>{' '}
+                          → <strong>Create Credentials → OAuth client ID</strong> (Application type: <strong>Web application</strong>).
+                        </li>
+                        <li>
+                          Under <strong>Authorized JavaScript origins</strong>, paste your GitHub Pages root domain (e.g. <code className="font-mono text-amber-200">{detectedOrigin}</code> — no trailing slash or path).
+                        </li>
+                        <li>
+                          Copy the generated <code className="font-mono">...apps.googleusercontent.com</code> Client ID into the box above (or into <code className="font-mono text-amber-200">DEFAULT_GOOGLE_OAUTH_CLIENT_ID</code> at the top of <code className="font-mono">index.html</code>).
+                        </li>
+                      </ol>
+                    </div>
+                  </div>
+
+                  {/* B. Connection URL & Live Sync Controls */}
+                  <div className={`${cardClass} rounded-2xl p-5 space-y-4 text-xs`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-base font-extrabold text-amber-300">
+                        B. Connect Your Auto-Built Google Sheets Web App URL
+                      </h2>
+                      <label className="flex items-center gap-2 font-bold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={sheetsAutoSync}
+                          onChange={(e) => setSheetsAutoSync(e.target.checked)}
+                        />
+                        Auto-Sync Every Registration, RSVP & Check-In Live
+                      </label>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="url"
+                        value={sheetsUrlDraft}
+                        onChange={(e) => setSheetsUrlDraft(e.target.value)}
+                        placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                        className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-indigo-400/40 text-white font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          onSaveSheetsUrl(sheetsUrlDraft);
+                          if (sheetsUrlDraft.trim()) {
+                            await onPushGoogleSheets(sheetsUrlDraft.trim(), false);
+                          } else {
+                            showToast('Cleared Google Sheets Web App URL.', 'info');
+                          }
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black shrink-0"
+                      >
+                        Connect & Auto-Build Tabs
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={!sheetsWebAppUrl}
+                        onClick={() => onPushGoogleSheets(sheetsWebAppUrl, false)}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-400 disabled:opacity-40 text-slate-950 font-extrabold flex items-center gap-1.5"
+                      >
+                        <Upload className="w-3.5 h-3.5" /> Push All 9 Tabs to Google Sheets Now
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!sheetsWebAppUrl}
+                        onClick={() => onPullGoogleSheets(sheetsWebAppUrl, false)}
+                        className="px-3.5 py-2 rounded-xl bg-sky-400 disabled:opacity-40 text-slate-950 font-extrabold flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Pull Latest Data from Google Sheets
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          downloadMultiTabSpreadsheetXml({
+                            branding,
+                            sessionTracks,
+                            formFields,
+                            sessions,
+                            users,
+                            rsvps,
+                            checkins,
+                            announcements,
+                            floorRooms,
+                            eventGuide,
+                            engagement
+                          });
+                          showToast(
+                            'Downloaded 9-Tab CCISD Workbook! Drag it into Google Drive -> Open with Google Sheets.'
+                          );
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-300/40 text-indigo-100 font-extrabold flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download Ready-Made 9-Tab Workbook (.XLS)
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] opacity-75 leading-relaxed">
+                      <strong>Tip for GitHub Pages:</strong> Once you paste your Web App URL above, you can also paste that same URL into{' '}
+                      <code className="px-1.5 py-0.5 rounded bg-slate-950 font-mono text-amber-200">
+                        DEFAULT_GOOGLE_SHEETS_WEBAPP_URL
+                      </code>{' '}
+                      at the top of <code className="font-mono">index.html</code> so every visitor’s phone and laptop automatically connects to the exact same Google Sheet!
+                    </p>
+                  </div>
+
+                  {/* Preview of All 9 Auto-Generated Tabs */}
+                  <div className={`${cardClass} rounded-2xl p-5 space-y-3 text-xs`}>
+                    <h2 className="text-base font-extrabold text-teal-300">
+                      2. Tabs Automatically Created & Synced in Your Google Sheet
+                    </h2>
+                    <div className="grid sm:grid-cols-3 gap-2.5">
+                      {[
+                        ['Users_Roster', `${users.length} rows`, 'Google emails, names, districts, roles & MOECS PIC #'],
+                        ['Sessions_Agenda', `${sessions.length} rows`, 'Titles, speakers, time slots, rooms, caps & 6-char codes'],
+                        ['Session_RSVPs', `${rsvps.length} rows`, 'Every user’s personal schedule & waitlist assignments'],
+                        ['Session_CheckIns', `${checkins.length} rows`, 'Timestamped 6-char code & admin SCECH check-ins'],
+                        ['Tracks', `${sessionTracks.length} rows`, 'All active conference learning tracks'],
+                        ['Rooms_Directory', `${floorRooms.length} rows`, 'Breakout rooms, wings, capacities & AV notes'],
+                        ['Announcements', `${announcements.length} rows`, 'Broadcast messages & urgent banner status'],
+                        ['Survey_Feedback', `${engagement.surveys.length} rows`, '5-star session evaluations & educator comments'],
+                        ['App_State_JSON', 'Live Snapshot', 'Full two-way cloud state backup including branding colors']
+                      ].map(([tabName, badge, desc]) => (
+                        <div key={tabName} className={`${subtleCardClass} rounded-xl p-3 space-y-1`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-black text-amber-300">{tabName}</span>
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-bold">
+                              {badge}
+                            </span>
+                          </div>
+                          <p className="text-[11px] opacity-80 leading-snug">{desc}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Zero-Tab-Setup Google Apps Script Copy Card */}
+                  <div className={`${cardClass} rounded-2xl p-5 space-y-4 text-xs`}>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-base font-extrabold text-indigo-300">
+                          3. One-Time 60-Second Google Drive Auto-Provisioner
+                        </h2>
+                        <p className="opacity-80 mt-0.5">
+                          Google security requires scripts to be authorized under your own Google Account—this script builds the entire Google Sheet and all 9 tabs for you automatically!
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const code = buildAutoProvisionAppsScript();
+                          copyTextSafely(code);
+                          showToast('Copied Auto-Builder Google Apps Script to clipboard!');
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black flex items-center gap-1.5 shadow"
+                      >
+                        <Check className="w-4 h-4" /> Copy Auto-Builder Script
+                      </button>
+                    </div>
+
+                    <ol className="list-decimal list-inside space-y-1.5 opacity-90 leading-relaxed bg-slate-950/60 p-4 rounded-xl border border-indigo-400/20">
+                      <li>
+                        Open{' '}
+                        <a
+                          href="https://script.new"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-teal-300 underline font-extrabold"
+                        >
+                          https://script.new
+                        </a>{' '}
+                        while signed into your CCISD Google Account (you do <strong>not</strong> need to create a Google Sheet first).
+                      </li>
+                      <li>
+                        Replace the default <code className="font-mono">myFunction()</code> with the{' '}
+                        <strong>Auto-Builder Script</strong> below and click <strong>Deploy → New deployment</strong>.
+                      </li>
+                      <li>
+                        Choose type <strong>Web app</strong>, set <em>Execute as:</em> <strong>Me</strong>, set{' '}
+                        <em>Who has access:</em> <strong>Anyone</strong>, click <strong>Deploy</strong>, and paste the Web App URL into Box #1 above.
+                      </li>
+                    </ol>
+
+                    <textarea
+                      readOnly
+                      rows={10}
+                      value={buildAutoProvisionAppsScript()}
+                      className="w-full p-3.5 rounded-xl bg-slate-950 border border-indigo-400/30 text-emerald-200 font-mono text-[11px] leading-relaxed"
+                    />
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         </div>
@@ -5956,6 +6633,7 @@
     function GoogleAuthModal({
       mode,
       branding,
+      googleClientId,
       auth,
       users,
       currentGoogleEmail,
@@ -5963,11 +6641,13 @@
       onClose
     }) {
       const isAdminMode = mode === 'admin';
+      const strictOAuthOnly = Boolean(branding.strictGoogleOAuthOnly && googleClientId);
       const [showCustomAccountForm, setShowCustomAccountForm] = useState(false);
       const [customEmail, setCustomEmail] = useState('');
       const [customName, setCustomName] = useState('');
       const [oauthNotice, setOauthNotice] = useState('');
       const [isPopupLoading, setIsPopupLoading] = useState(false);
+      const gsiButtonContainerRef = useRef(null);
 
       const displayedAccounts = useMemo(() => {
         if (isAdminMode) {
@@ -5976,40 +6656,166 @@
         return users;
       }, [users, isAdminMode]);
 
+      // 1. Initialize & Render Official Google Identity Services (GIS) Sign-In Button
+      useEffect(() => {
+        if (!googleClientId) return undefined;
+
+        let cancelled = false;
+        const tryInitGsi = () => {
+          if (cancelled) return;
+          const gsi = window.google?.accounts?.id;
+          if (!gsi) {
+            setTimeout(tryInitGsi, 250);
+            return;
+          }
+          try {
+            gsi.initialize({
+              client_id: googleClientId,
+              callback: (response) => {
+                const payload = decodeGoogleCredentialJwt(response?.credential);
+                if (payload?.email) {
+                  onAuthenticated(
+                    {
+                      uid: payload.sub || `google-${Date.now()}`,
+                      email: payload.email,
+                      displayName: payload.name || '',
+                      photoURL: payload.picture || ''
+                    },
+                    mode
+                  );
+                } else {
+                  setOauthNotice('Could not verify Google ID credential token.');
+                }
+              },
+              auto_select: false,
+              cancel_on_tap_outside: true
+            });
+
+            if (gsiButtonContainerRef.current) {
+              gsiButtonContainerRef.current.innerHTML = '';
+              gsi.renderButton(gsiButtonContainerRef.current, {
+                theme: 'filled_black',
+                size: 'large',
+                type: 'standard',
+                shape: 'pill',
+                text: 'continue_with',
+                logo_alignment: 'left',
+                width: 340
+              });
+            }
+          } catch (err) {
+            console.error('Google Identity Services init error:', err);
+          }
+        };
+
+        tryInitGsi();
+        return () => {
+          cancelled = true;
+        };
+      }, [googleClientId, mode]);
+
+      // 2. Direct Google OAuth 2.0 Token Popup (GIS oauth2.initTokenClient -> Google UserInfo API, or Firebase fallback)
       const handleRealGooglePopup = async () => {
-        if (!auth) {
-          setOauthNotice(
-            'Choose one of your Google Workspace accounts below or select "Use another Google Account". (To enable live Google OAuth popups on GitHub Pages, paste your Firebase config into GITHUB_FIREBASE_CONFIG at the top of index.html.)'
-          );
-          setShowCustomAccountForm(true);
+        setOauthNotice('');
+
+        // Path A: Native Google Identity Services OAuth 2.0 Token Client (Zero Firebase Required!)
+        if (googleClientId && window.google?.accounts?.oauth2) {
+          setIsPopupLoading(true);
+          try {
+            const tokenClient = window.google.accounts.oauth2.initTokenClient({
+              client_id: googleClientId,
+              scope: 'openid email profile',
+              prompt: 'select_account',
+              error_callback: (err) => {
+                setIsPopupLoading(false);
+                setOauthNotice(
+                  `Google OAuth popup closed or blocked (${err?.type || 'popup_error'}). Confirm this domain is listed in your Client ID's Authorized JavaScript origins.`
+                );
+              },
+              callback: async (tokenResponse) => {
+                if (tokenResponse?.error || !tokenResponse?.access_token) {
+                  setIsPopupLoading(false);
+                  setOauthNotice(
+                    tokenResponse?.error_description ||
+                      'Google OAuth authorization was cancelled.'
+                  );
+                  return;
+                }
+                try {
+                  const profileRes = await fetch(
+                    'https://www.googleapis.com/oauth2/v3/userinfo',
+                    {
+                      headers: {
+                        Authorization: `Bearer ${tokenResponse.access_token}`
+                      }
+                    }
+                  );
+                  const profile = await profileRes.json();
+                  setIsPopupLoading(false);
+                  if (profile?.email) {
+                    onAuthenticated(
+                      {
+                        uid: profile.sub || `google-${Date.now()}`,
+                        email: profile.email,
+                        displayName: profile.name || '',
+                        photoURL: profile.picture || ''
+                      },
+                      mode
+                    );
+                  } else {
+                    setOauthNotice('Google OAuth succeeded, but no email address was returned.');
+                  }
+                } catch (fetchErr) {
+                  setIsPopupLoading(false);
+                  setOauthNotice('Failed to retrieve Google profile from Google UserInfo API.');
+                }
+              }
+            });
+            tokenClient.requestAccessToken();
+            return;
+          } catch (err) {
+            setIsPopupLoading(false);
+            setOauthNotice(
+              'Unable to launch Google OAuth popup. Check that your Client ID and Authorized JavaScript Origin match this domain.'
+            );
+            return;
+          }
+        }
+
+        // Path B: Optional Firebase Auth Google Popup (if GITHUB_FIREBASE_CONFIG is provided)
+        if (auth) {
+          setIsPopupLoading(true);
+          try {
+            const provider = new GoogleAuthProvider();
+            provider.setCustomParameters({ prompt: 'select_account' });
+            const result = await signInWithPopup(auth, provider);
+            if (result?.user?.email) {
+              onAuthenticated(
+                {
+                  uid: result.user.uid,
+                  email: result.user.email,
+                  displayName: result.user.displayName || '',
+                  photoURL: result.user.photoURL || ''
+                },
+                mode
+              );
+            }
+          } catch (err) {
+            setOauthNotice(
+              'Firebase Google popup requires adding your GitHub Pages domain to Firebase Auth -> Authorized Domains.'
+            );
+            if (!strictOAuthOnly) setShowCustomAccountForm(true);
+          } finally {
+            setIsPopupLoading(false);
+          }
           return;
         }
 
-        setIsPopupLoading(true);
-        setOauthNotice('');
-        try {
-          const provider = new GoogleAuthProvider();
-          provider.setCustomParameters({ prompt: 'select_account' });
-          const result = await signInWithPopup(auth, provider);
-          if (result?.user?.email) {
-            onAuthenticated(
-              {
-                uid: result.user.uid,
-                email: result.user.email,
-                displayName: result.user.displayName || '',
-                photoURL: result.user.photoURL || ''
-              },
-              mode
-            );
-          }
-        } catch (err) {
-          setOauthNotice(
-            'Google OAuth popup requires adding your GitHub Pages domain to Firebase Auth -> Authorized Domains. Select a Google account below or enter any Google / Google Workspace email to sign in now.'
-          );
-          setShowCustomAccountForm(true);
-        } finally {
-          setIsPopupLoading(false);
-        }
+        // Path C: Preview / Sandbox Hint when Client ID hasn't been pasted yet
+        setOauthNotice(
+          'Google OAuth 2.0 is wired into the code! Paste your Google OAuth Client ID in Footer → Admin Login → Google OAuth & Sheets (or DEFAULT_GOOGLE_OAUTH_CLIENT_ID) to open live Google popups on GitHub Pages. For immediate preview testing, pick an account below.'
+        );
+        if (!strictOAuthOnly) setShowCustomAccountForm(true);
       };
 
       return (
@@ -6024,10 +6830,12 @@
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-bold text-slate-600">
                   <GoogleLogoSVG className="w-4 h-4" />
-                  <span>Sign in with Google</span>
+                  <span>
+                    {googleClientId ? 'Google OAuth 2.0 Verified Sign-In' : 'Sign in with Google'}
+                  </span>
                 </div>
                 <h3 id="google-signin-heading" className="text-xl font-black text-slate-950">
-                  {isAdminMode ? 'Choose an Admin Google Account' : 'Choose a Google Account'}
+                  {isAdminMode ? 'CCISD Admin Google Sign-In' : 'Sign in with your Google Account'}
                 </h3>
                 <p className="text-xs text-slate-600">
                   to continue to <strong>{branding.title}</strong> ({branding.subtitle})
@@ -6043,6 +6851,14 @@
               </button>
             </div>
 
+            {/* Official Rendered Google Identity Services Button (when Client ID is present) */}
+            {googleClientId && (
+              <div className="flex flex-col items-center justify-center space-y-2 pt-1">
+                <div ref={gsiButtonContainerRef} className="min-h-[44px] flex items-center justify-center" />
+              </div>
+            )}
+
+            {/* Direct OAuth 2.0 Token Popup Trigger */}
             <button
               type="button"
               onClick={handleRealGooglePopup}
@@ -6053,7 +6869,11 @@
                 <GoogleLogoSVG className="w-4 h-4" />
               </span>
               <span>
-                {isPopupLoading ? 'Opening Google Sign-In...' : 'Continue with Google OAuth Popup'}
+                {isPopupLoading
+                  ? 'Connecting to Google OAuth 2.0...'
+                  : googleClientId
+                  ? 'Open Google Account Chooser Popup'
+                  : 'Continue with Google OAuth Popup'}
               </span>
             </button>
 
@@ -6063,120 +6883,125 @@
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                {isAdminMode
-                  ? 'Authorized CCISD Admin Google Accounts'
-                  : 'Google Workspace & Educator Accounts'}
-              </div>
-              <div className="divide-y divide-slate-200 border border-slate-200 rounded-2xl overflow-hidden max-h-60 overflow-y-auto">
-                {displayedAccounts.map((acc) => {
-                  const isCurrent =
-                    currentGoogleEmail &&
-                    acc.email.toLowerCase() === currentGoogleEmail.toLowerCase();
-                  return (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      onClick={() =>
-                        onAuthenticated(
-                          {
-                            uid: acc.googleUid || `google-${acc.id}`,
-                            email: acc.email,
-                            displayName: acc.name,
-                            photoURL: acc.photoURL || ''
-                          },
-                          mode
-                        )
-                      }
-                      className="w-full px-3.5 py-3 bg-white hover:bg-slate-50 transition flex items-center gap-3 text-left"
-                    >
-                      <GoogleUserAvatar user={acc} size={38} showGoogleBadge={false} />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs sm:text-sm font-extrabold text-slate-950 truncate flex items-center gap-1.5">
-                          <span>{acc.name}</span>
-                          {acc.role === 'admin' && (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-black">
-                              ADMIN
-                            </span>
-                          )}
-                          {isCurrent && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-black">
-                              ACTIVE
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-600 truncate">{acc.email}</div>
-                        <div className="text-[11px] text-slate-500 truncate">{acc.district}</div>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  );
-                })}
-
-                <button
-                  type="button"
-                  onClick={() => setShowCustomAccountForm((prev) => !prev)}
-                  className="w-full px-3.5 py-3 bg-slate-50 hover:bg-slate-100 transition flex items-center gap-3 text-left text-xs font-extrabold text-slate-800"
-                >
-                  <div className="w-9 h-9 rounded-full bg-white border border-slate-300 flex items-center justify-center shrink-0">
-                    <UserPlus className="w-4 h-4 text-slate-700" />
+            {/* Preview / Quick-Test Account Picker (Automatically hidden when Production Lock is enabled) */}
+            {!strictOAuthOnly && (
+              <>
+                <div className="space-y-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                    {isAdminMode
+                      ? 'Authorized CCISD Admin Google Accounts (Preview / Test)'
+                      : 'Quick-Test Educator Accounts (Hide via Production Lock in Admin)'}
                   </div>
-                  <span>Use another Google Account (@gmail.com or school district)</span>
-                </button>
-              </div>
-            </div>
+                  <div className="divide-y divide-slate-200 border border-slate-200 rounded-2xl overflow-hidden max-h-60 overflow-y-auto">
+                    {displayedAccounts.map((acc) => {
+                      const isCurrent =
+                        currentGoogleEmail &&
+                        acc.email.toLowerCase() === currentGoogleEmail.toLowerCase();
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() =>
+                            onAuthenticated(
+                              {
+                                uid: acc.googleUid || `google-${acc.id}`,
+                                email: acc.email,
+                                displayName: acc.name,
+                                photoURL: acc.photoURL || ''
+                              },
+                              mode
+                            )
+                          }
+                          className="w-full px-3.5 py-3 bg-white hover:bg-slate-50 transition flex items-center gap-3 text-left"
+                        >
+                          <GoogleUserAvatar user={acc} size={38} showGoogleBadge={false} />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs sm:text-sm font-extrabold text-slate-950 truncate flex items-center gap-1.5">
+                              <span>{acc.name}</span>
+                              {acc.role === 'admin' && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-black">
+                                  ADMIN
+                                </span>
+                              )}
+                              {isCurrent && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-black">
+                                  ACTIVE
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-600 truncate">{acc.email}</div>
+                            <div className="text-[11px] text-slate-500 truncate">{acc.district}</div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      );
+                    })}
 
-            {showCustomAccountForm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!customEmail.trim()) return;
-                  onAuthenticated(
-                    {
-                      uid: `google-${Date.now()}`,
-                      email: customEmail.trim().toLowerCase(),
-                      displayName: customName.trim(),
-                      photoURL: ''
-                    },
-                    mode
-                  );
-                }}
-                className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 text-xs"
-              >
-                <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
-                  <GoogleLogoSVG className="w-3.5 h-3.5" /> Enter Google or Google Workspace Account
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomAccountForm((prev) => !prev)}
+                      className="w-full px-3.5 py-3 bg-slate-50 hover:bg-slate-100 transition flex items-center gap-3 text-left text-xs font-extrabold text-slate-800"
+                    >
+                      <div className="w-9 h-9 rounded-full bg-white border border-slate-300 flex items-center justify-center shrink-0">
+                        <UserPlus className="w-4 h-4 text-slate-700" />
+                      </div>
+                      <span>Use another Google Account (@gmail.com or school district)</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 block">Google Email Address *</label>
-                  <input
-                    type="email"
-                    required
-                    value={customEmail}
-                    onChange={(e) => setCustomEmail(e.target.value)}
-                    placeholder="educator@gmail.com or name@district.k12.mi.us"
-                    className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-950"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 block">
-                    Google Display Name (For new registrations)
-                  </label>
-                  <input
-                    type="text"
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    placeholder="Jane Virtanen"
-                    className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-950"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs shadow"
-                >
-                  Continue with This Google Account
-                </button>
-              </form>
+
+                {showCustomAccountForm && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!customEmail.trim()) return;
+                      onAuthenticated(
+                        {
+                          uid: `google-${Date.now()}`,
+                          email: customEmail.trim().toLowerCase(),
+                          displayName: customName.trim(),
+                          photoURL: ''
+                        },
+                        mode
+                      );
+                    }}
+                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 text-xs"
+                  >
+                    <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <GoogleLogoSVG className="w-3.5 h-3.5" /> Enter Google or Google Workspace Account
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-700 block">Google Email Address *</label>
+                      <input
+                        type="email"
+                        required
+                        value={customEmail}
+                        onChange={(e) => setCustomEmail(e.target.value)}
+                        placeholder="educator@gmail.com or name@district.k12.mi.us"
+                        className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-950"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-700 block">
+                        Google Display Name (For new registrations)
+                      </label>
+                      <input
+                        type="text"
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                        placeholder="Jane Virtanen"
+                        className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-950"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs shadow"
+                    >
+                      Continue with This Google Account
+                    </button>
+                  </form>
+                )}
+              </>
             )}
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -6960,6 +7785,383 @@
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
+    }
+
+    function copyTextSafely(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {
+          fallbackCopyText(text);
+        });
+      } else {
+        fallbackCopyText(text);
+      }
+    }
+
+    // Decodes a Google Identity Services (GIS) OAuth 2.0 JWT ID credential payload
+    function decodeGoogleCredentialJwt(jwtToken) {
+      if (!jwtToken || typeof jwtToken !== 'string') return null;
+      try {
+        const parts = jwtToken.split('.');
+        if (parts.length < 2) return null;
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+        const binary = atob(padded);
+        const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+        const jsonText = new TextDecoder('utf-8').decode(bytes);
+        return JSON.parse(jsonText);
+      } catch (err) {
+        console.error('Failed to decode Google JWT credential:', err);
+        return null;
+      }
+    }
+
+    function fallbackCopyText(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch (_) {}
+      document.body.removeChild(ta);
+    }
+
+    // Builds clean, structured rows for all 8 human-readable Google Sheets tabs
+    function buildTabularSheetsPayload(snapshot) {
+      const usersList = snapshot.users || [];
+      const sessionsList = snapshot.sessions || [];
+      const rsvpsList = snapshot.rsvps || [];
+      const checkinsList = snapshot.checkins || [];
+      const tracksList = snapshot.sessionTracks || [];
+      const roomsList = snapshot.floorRooms || [];
+      const annsList = snapshot.announcements || [];
+      const surveysList = snapshot.engagement?.surveys || [];
+
+      return {
+        Users_Roster: {
+          headers: [
+            'User ID',
+            'Full Name',
+            'Google Account Email',
+            'Role',
+            'School District',
+            'Registration Status',
+            'Educator Role',
+            'MOECS PIC Number',
+            'Dietary Preference',
+            'Registered At'
+          ],
+          rows: usersList.map((u) => [
+            u.id || '',
+            u.name || '',
+            u.email || '',
+            u.role || 'attendee',
+            u.district || '',
+            u.status || 'confirmed',
+            u.customResponses?.jobRole || '',
+            u.customResponses?.picNumber || '',
+            u.customResponses?.dietary || '',
+            u.registeredAt || ''
+          ])
+        },
+        Sessions_Agenda: {
+          headers: [
+            'Session ID',
+            'Time Slot',
+            'Session Title',
+            'Learning Track',
+            'Room Location',
+            'Capacity',
+            '6-Char Check-In Code',
+            'Presenter(s)',
+            'Resources URL',
+            'Description'
+          ],
+          rows: sessionsList.map((s) => [
+            s.id || '',
+            s.timeSlot || '',
+            s.title || '',
+            s.track || '',
+            s.room || '',
+            Number(s.capacity || 0),
+            s.code || '',
+            s.speaker || '',
+            s.resourcesUrl || '',
+            s.description || ''
+          ])
+        },
+        Session_RSVPs: {
+          headers: [
+            'Attendee Name',
+            'Google Email',
+            'School District',
+            'Time Slot',
+            'Session Title',
+            'Room Location',
+            'RSVP Status',
+            'User ID',
+            'Session ID'
+          ],
+          rows: rsvpsList.map((r) => {
+            const u = usersList.find((usr) => usr.id === r.userId);
+            const s = sessionsList.find((ses) => ses.id === r.sessionId);
+            return [
+              u?.name || '',
+              u?.email || '',
+              u?.district || '',
+              s?.timeSlot || '',
+              s?.title || '',
+              s?.room || '',
+              r.status || 'confirmed',
+              r.userId || '',
+              r.sessionId || ''
+            ];
+          })
+        },
+        Session_CheckIns: {
+          headers: [
+            'Check-In ID',
+            'Timestamp',
+            'Attendee Name',
+            'Google Email',
+            'School District',
+            'MOECS PIC Number',
+            'Session Title',
+            '6-Char Code',
+            'Time Slot',
+            'Room Location',
+            'Verification Method'
+          ],
+          rows: checkinsList.map((c) => {
+            const u = usersList.find((usr) => usr.id === c.userId);
+            const s = sessionsList.find((ses) => ses.id === c.sessionId);
+            return [
+              c.id || '',
+              c.timestamp || '',
+              u?.name || '',
+              u?.email || '',
+              u?.district || '',
+              u?.customResponses?.picNumber || '',
+              s?.title || '',
+              s?.code || '',
+              s?.timeSlot || '',
+              s?.room || '',
+              c.method || ''
+            ];
+          })
+        },
+        Tracks: {
+          headers: ['Track Order', 'Track Name', 'Session Count'],
+          rows: tracksList.map((t, idx) => [
+            idx + 1,
+            t,
+            sessionsList.filter((s) => s.track === t).length
+          ])
+        },
+        Rooms_Directory: {
+          headers: ['Room ID', 'Room Name', 'Building Wing / Level', 'Capacity', 'Notes'],
+          rows: roomsList.map((rm) => [
+            rm.id || '',
+            rm.name || '',
+            rm.wing || '',
+            Number(rm.capacity || 0),
+            rm.notes || ''
+          ])
+        },
+        Announcements: {
+          headers: ['Announcement ID', 'Headline', 'Message', 'Audience', 'Urgent Banner', 'Posted At'],
+          rows: annsList.map((a) => [
+            a.id || '',
+            a.title || '',
+            a.message || '',
+            a.audience || '',
+            a.urgent ? 'YES' : 'NO',
+            a.createdAt || ''
+          ])
+        },
+        Survey_Feedback: {
+          headers: ['Survey ID', 'Session Title', 'Attendee Name', 'Google Email', 'Star Rating (1-5)', 'Comment', 'Submitted At'],
+          rows: surveysList.map((srv) => {
+            const u = usersList.find((usr) => usr.id === srv.userId);
+            const s = sessionsList.find((ses) => ses.id === srv.sessionId);
+            return [
+              srv.id || '',
+              s?.title || '',
+              u?.name || 'Attendee',
+              u?.email || '',
+              Number(srv.rating || 5),
+              srv.comment || '',
+              srv.createdAt || ''
+            ];
+          })
+        }
+      };
+    }
+
+    // Generates a multi-worksheet SpreadsheetML workbook (.xls) that opens directly in Google Sheets with all tabs intact
+    function downloadMultiTabSpreadsheetXml(snapshot) {
+      const tabs = buildTabularSheetsPayload(snapshot);
+      const escXml = (val) =>
+        String(val === null || val === undefined ? '' : val)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+
+      const worksheetXml = Object.entries(tabs)
+        .map(([sheetName, table]) => {
+          const headerCells = table.headers
+            .map((h) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escXml(h)}</Data></Cell>`)
+            .join('');
+          const bodyRows = table.rows
+            .map(
+              (row) =>
+                `<Row>${row
+                  .map((cell) => {
+                    const isNum = typeof cell === 'number' && Number.isFinite(cell);
+                    return `<Cell><Data ss:Type="${isNum ? 'Number' : 'String'}">${escXml(
+                      cell
+                    )}</Data></Cell>`;
+                  })
+                  .join('')}</Row>`
+            )
+            .join('\n');
+
+          return `<Worksheet ss:Name="${escXml(sheetName)}"><Table><Row>${headerCells}</Row>\n${bodyRows}</Table></Worksheet>`;
+        })
+        .join('\n');
+
+      const xmlDoc = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<?mso-application progid="Excel.Sheet"?>',
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"',
+        ' xmlns:o="urn:schemas-microsoft-com:office:office"',
+        ' xmlns:x="urn:schemas-microsoft-com:office:excel"',
+        ' xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
+        '<Styles>',
+        '<Style ss:ID="Default" ss:Name="Normal"><Font ss:FontName="Arial" ss:Size="10"/></Style>',
+        '<Style ss:ID="Header"><Font ss:FontName="Arial" ss:Size="10" ss:Bold="1" ss:Color="#FDE047"/><Interior ss:Color="#0A142F" ss:Pattern="Solid"/></Style>',
+        '</Styles>',
+        worksheetXml,
+        '</Workbook>'
+      ].join('\n');
+
+      const blob = new Blob([xmlDoc], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', 'CCISD_Constellation_9Tab_Notebook.xls');
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }
+
+    // Returns a self-provisioning Google Apps Script that automatically creates the Google Sheet & all 9 tabs
+    function buildAutoProvisionAppsScript() {
+      return [
+        '// ============================================================================',
+        '// CCISD CONSTELLATION OF LEARNING — AUTO-PROVISIONING GOOGLE SHEETS BACKEND',
+        '// Automatically creates the Google Sheet & all 9 formatted tabs in Drive!',
+        '// ============================================================================',
+        'var TAB_SPEC = {',
+        '  Users_Roster: ["User ID", "Full Name", "Google Account Email", "Role", "School District", "Registration Status", "Educator Role", "MOECS PIC Number", "Dietary Preference", "Registered At"],',
+        '  Sessions_Agenda: ["Session ID", "Time Slot", "Session Title", "Learning Track", "Room Location", "Capacity", "6-Char Check-In Code", "Presenter(s)", "Resources URL", "Description"],',
+        '  Session_RSVPs: ["Attendee Name", "Google Email", "School District", "Time Slot", "Session Title", "Room Location", "RSVP Status", "User ID", "Session ID"],',
+        '  Session_CheckIns: ["Check-In ID", "Timestamp", "Attendee Name", "Google Email", "School District", "MOECS PIC Number", "Session Title", "6-Char Code", "Time Slot", "Room Location", "Verification Method"],',
+        '  Tracks: ["Track Order", "Track Name", "Session Count"],',
+        '  Rooms_Directory: ["Room ID", "Room Name", "Building Wing / Level", "Capacity", "Notes"],',
+        '  Announcements: ["Announcement ID", "Headline", "Message", "Audience", "Urgent Banner", "Posted At"],',
+        '  Survey_Feedback: ["Survey ID", "Session Title", "Attendee Name", "Google Email", "Star Rating (1-5)", "Comment", "Submitted At"],',
+        '  App_State_JSON: ["Updated At", "Full Conference JSON Snapshot"]',
+        '};',
+        '',
+        'function getOrCreateCCISDNotebook() {',
+        '  var props = PropertiesService.getScriptProperties();',
+        '  var sheetId = props.getProperty("CCISD_SPREADSHEET_ID");',
+        '  var ss = null;',
+        '  if (sheetId) {',
+        '    try { ss = SpreadsheetApp.openById(sheetId); } catch (err) { ss = null; }',
+        '  }',
+        '  if (!ss) {',
+        '    ss = SpreadsheetApp.create("CCISD Constellation of Learning — Live Conference Database");',
+        '    props.setProperty("CCISD_SPREADSHEET_ID", ss.getId());',
+        '  }',
+        '  var names = Object.keys(TAB_SPEC);',
+        '  for (var i = 0; i < names.length; i++) {',
+        '    var tabName = names[i];',
+        '    var sheet = ss.getSheetByName(tabName);',
+        '    if (!sheet) {',
+        '      sheet = ss.insertSheet(tabName);',
+        '      var headers = TAB_SPEC[tabName];',
+        '      sheet.getRange(1, 1, 1, headers.length).setValues([headers])',
+        '        .setBackground("#0a142f").setFontColor("#fde047").setFontWeight("bold");',
+        '      sheet.setFrozenRows(1);',
+        '    }',
+        '  }',
+        '  var blank = ss.getSheetByName("Sheet1");',
+        '  if (blank && ss.getSheets().length > 1) { ss.deleteSheet(blank); }',
+        '  return ss;',
+        '}',
+        '',
+        'function doGet(e) {',
+        '  var ss = getOrCreateCCISDNotebook();',
+        '  var stateSheet = ss.getSheetByName("App_State_JSON");',
+        '  var rawJson = stateSheet.getLastRow() >= 2 ? stateSheet.getRange(2, 2).getValue() : "";',
+        '  var parsed = null;',
+        '  if (rawJson) {',
+        '    try { parsed = JSON.parse(rawJson); } catch (err) { parsed = null; }',
+        '  }',
+        '  return ContentService.createTextOutput(JSON.stringify({',
+        '    ok: true,',
+        '    spreadsheetId: ss.getId(),',
+        '    spreadsheetUrl: ss.getUrl(),',
+        '    state: parsed',
+        '  })).setMimeType(ContentService.MimeType.JSON);',
+        '}',
+        '',
+        'function doPost(e) {',
+        '  var lock = LockService.getScriptLock();',
+        '  lock.tryLock(10000);',
+        '  try {',
+        '    var ss = getOrCreateCCISDNotebook();',
+        '    var body = JSON.parse(e.postData.contents || "{}");',
+        '    var tabs = body.tabs || {};',
+        '    var tabNames = Object.keys(tabs);',
+        '    for (var i = 0; i < tabNames.length; i++) {',
+        '      var name = tabNames[i];',
+        '      var sheet = ss.getSheetByName(name) || ss.insertSheet(name);',
+        '      var headers = tabs[name].headers || TAB_SPEC[name] || [];',
+        '      var rows = tabs[name].rows || [];',
+        '      sheet.clearContents();',
+        '      if (headers.length > 0) {',
+        '        sheet.getRange(1, 1, 1, headers.length).setValues([headers])',
+        '          .setBackground("#0a142f").setFontColor("#fde047").setFontWeight("bold");',
+        '        sheet.setFrozenRows(1);',
+        '      }',
+        '      if (rows.length > 0 && headers.length > 0) {',
+        '        sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);',
+        '      }',
+        '    }',
+        '    if (body.state) {',
+        '      var stateSheet = ss.getSheetByName("App_State_JSON");',
+        '      stateSheet.getRange(2, 1, 1, 2).setValues([[new Date().toISOString(), JSON.stringify(body.state)]]);',
+        '    }',
+        '    return ContentService.createTextOutput(JSON.stringify({',
+        '      ok: true,',
+        '      spreadsheetId: ss.getId(),',
+        '      spreadsheetUrl: ss.getUrl()',
+        '    })).setMimeType(ContentService.MimeType.JSON);',
+        '  } catch (err) {',
+        '    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))',
+        '      .setMimeType(ContentService.MimeType.JSON);',
+        '  } finally {',
+        '    lock.releaseLock();',
+        '  }',
+        '}'
+      ].join('\n');
     }
 
     // Mount the CCISD Constellation Conference Platform
